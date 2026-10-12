@@ -39,12 +39,17 @@
             </fieldset>
 
             <fieldset>
-                <legend>渣组成 (g)</legend>
+                <legend id="slagLegend">渣组成（质量份）</legend>
                 <div class="field-grid">
                     <label>CaO    <input type="number" id="CaO_g"   step="any"></label>
                     <label>Al₂O₃  <input type="number" id="Al2O3_g" step="any"></label>
                     <label>SiO₂   <input type="number" id="SiO2_g"  step="any"></label>
+                    <label class="extra-slag">MnO <input type="number" id="MnO_g" step="any" min="0" value="0"></label>
+                    <label class="extra-slag">FeO <input type="number" id="FeO_g" step="any" min="0" value="0"></label>
+                    <label class="extra-slag">MgO <input type="number" id="MgO_g" step="any" min="0" value="0"></label>
                 </div>
+                <p id="slagHint" class="slag-note">按质量份填写，不加入请填 0；自动折算为 1 g 初始渣。</p>
+                <div id="slagPreview" class="slag-preview" role="status" aria-live="polite"></div>
             </fieldset>
 
             <fieldset>
@@ -167,9 +172,9 @@
                 <details>
                     <summary>100g 归一化规则</summary>
                     <div class="guide-body">
-                        <p>FactSage 以 <strong>100g 钢液</strong>为基准进行归一化计算。所有输入量都是基于这个基准的克数。</p>
+                        <p>本系统以 <strong>100g 钢液</strong>为计算基准。钢液组成填克数；脱氧渣组成填质量份，由系统换算为实际克数。</p>
                         <p class="guide-rule">Fe + Mn + Si + Al + O + S = <strong>100.000 g</strong>（必须精确相等）</p>
-                        <p>渣组分（CaO、Al₂O₃、SiO₂）单独输入，不参与 100g 约束。渣钢比 = 渣总量 / 100g。</p>
+                        <p>脱氧渣可填写 Al₂O₃、SiO₂、MnO、FeO、CaO、MgO 六项质量份，不要求合计 100。每项实际质量 = 该项质量份 ÷ 总质量份 × 1g，初始钢液:渣 = 100:1。平衡后渣量可变化。脱硫仍按原有克数输入。</p>
                         <p><strong>实际换算</strong>：计算结果按实际钢水量等比放大。例如 alpha = 2.5g，钢水量 130 吨：</p>
                         <p class="guide-formula">实际用量 = 2.5 × (130,000,000 / 100) = 3,250 kg</p>
                     </div>

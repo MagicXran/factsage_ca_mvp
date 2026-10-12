@@ -133,6 +133,11 @@ input, select {
 }
 input:focus, select:focus { border-color: var(--primary); }
 
+.slag-note { margin: 10px 0 6px; color: var(--text-secondary); font-size: .8rem; }
+.slag-preview { padding: 8px 10px; background: var(--primary-light); border-radius: 4px; font-size: .8rem; overflow-wrap: anywhere; }
+.slag-preview strong { color: var(--primary-dark); }
+.slag-preview.invalid { color: var(--error); background: #ffebee; }
+
 /* ── 按钮 ────────────────────────────────────────── */
 .btn-row {
     display: flex;

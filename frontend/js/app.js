@@ -48,6 +48,8 @@
     let currentJobId = null;
     // 当前结果缓存（用于吨位换算）
     let currentResult = null;
+    const SLAG_OXIDES = ["Al2O3", "SiO2", "MnO", "FeO", "CaO", "MgO"];
+    let slagInputMode = "parts";
 
     // 预设名称映射
     const TYPE_TO_PRESET = {
@@ -67,7 +69,7 @@
         try {
             const info = await api("GET", "/config/info");
             if (info.mock_mode) {
-                modeTag.textContent = "Mock 模式";
+                modeTag.textContent = "Mock 模式（模拟结果）";
                 modeTag.className = "tag tag-mock";
             } else {
                 modeTag.textContent = "生产模式";
@@ -84,6 +86,9 @@
         );
         btnPreset.addEventListener("click", loadPreset);
         btnCalc.addEventListener("click", submitCalc);
+        for (const oxide of SLAG_OXIDES) {
+            document.getElementById(oxide + "_g").addEventListener("input", updateSlagPreview);
+        }
 
         // 物料变更 → 联动目标元素、纯度、solve_species
         $("#material_select").addEventListener("change", onMaterialChange);
@@ -236,7 +241,7 @@
         }
     }
 
-    function fillForm(data) {
+    function fillForm(data, historical = false) {
         const s = data.steel || {};
         const g = data.slag || {};
         const c = data.conditions || {};
@@ -264,9 +269,19 @@
         setVal("Al_g", s.Al_g);
         setVal("O_g", s.O_g);
         setVal("S_g", s.S_g);
-        setVal("CaO_g", g.CaO_g);
-        setVal("Al2O3_g", g.Al2O3_g);
-        setVal("SiO2_g", g.SiO2_g);
+        // 旧历史仍显示原始克数；新任务和带质量份的历史显示质量份。
+        slagInputMode = calcType === "deoxidation" && (!historical || data.slag_parts) ? "parts" : "grams";
+        for (const oxide of SLAG_OXIDES) {
+            const value = slagInputMode === "parts" && data.slag_parts
+                ? data.slag_parts[oxide] : g[oxide + "_g"];
+            setVal(oxide + "_g", value ?? 0);
+        }
+        $("#slagLegend").textContent = slagInputMode === "parts" ? "渣组成（质量份）" : "渣组成 (g)";
+        $("#slagHint").textContent = slagInputMode === "parts"
+            ? "按质量份填写，不加入请填 0；保持组成比例，自动折算为 1 g 初始渣。"
+            : historical ? "历史任务的实际输入质量，按原记录展示，不重新换算。" : "脱硫保持原有克数输入，不执行 100:1 换算。";
+        document.querySelectorAll(".extra-slag").forEach(el => el.classList.toggle("hidden", calcType !== "deoxidation"));
+        updateSlagPreview(historical ? g : null);
         setVal("T_C", c.T_C);
         setVal("P_atm", c.P_atm ?? 1);
         setVal("solve_species", data.solve_species || "Al");
@@ -290,9 +305,80 @@
         return el ? el.value.trim() : "";
     }
 
+    function readSlagValue(oxide) {
+        const raw = getStr(oxide + "_g");
+        const value = Number(raw);
+        if (!raw || !Number.isFinite(value) || value < 0) {
+            throw new Error(oxide + " 请填写非负有限数值，不加入请填 0");
+        }
+        return value;
+    }
+
+    function slagComposition() {
+        const oxides = slagInputMode === "parts" ? SLAG_OXIDES : ["CaO", "Al2O3", "SiO2"];
+        const parts = Object.fromEntries(oxides.map(oxide => [oxide, readSlagValue(oxide)]));
+        const total = Object.values(parts).reduce((a, b) => a + b, 0);
+        if (!Number.isFinite(total) || total <= 0) {
+            throw new Error("渣组成总量必须大于 0 且为有限数值");
+        }
+        const grams = Object.fromEntries(oxides.map(oxide => [oxide + "_g", slagInputMode === "parts" ? parts[oxide] / total : parts[oxide]]));
+        if (oxides.some(oxide => parts[oxide] > 0 && grams[oxide + "_g"] === 0)) {
+            throw new Error("渣组分比例差异过大，换算发生数值下溢，请检查输入");
+        }
+        return { parts, grams };
+    }
+
+    function formatSlagMass(value) {
+        return value !== 0 && Math.abs(value) < 0.000001 ? value.toExponential(4) : Number(value.toFixed(6)).toString();
+    }
+
+    function updateSlagPreview(savedGrams = null) {
+        const preview = $("#slagPreview");
+        preview.classList.remove("invalid");
+        try {
+            // 历史优先展示后端保存的实际克数；输入事件传入的 Event 不当作历史数据。
+            const historicalGrams = savedGrams && savedGrams.CaO_g != null ? savedGrams : null;
+            const grams = historicalGrams || slagComposition().grams;
+            const total = Object.values(grams).reduce((a, b) => a + b, 0);
+            const heading = slagInputMode === "parts" ? "100 g 钢液 → 1 g 初始渣（100:1）" : "初始渣合计 " + formatSlagMass(total) + " g";
+            preview.replaceChildren();
+            const title = document.createElement("strong");
+            title.textContent = heading;
+            const detail = document.createElement("div");
+            detail.textContent = SLAG_OXIDES.filter(oxide => grams[oxide + "_g"] != null)
+                .map(oxide => oxide + " " + formatSlagMass(grams[oxide + "_g"]) + " g").join(" · ");
+            preview.append(title, detail);
+        } catch (error) {
+            preview.textContent = error.message;
+            preview.classList.add("invalid");
+        }
+    }
+
     // ── 提交计算 ──────────────────────────────────────
 
     async function submitCalc() {
+        let slagValues;
+        try {
+            slagValues = slagComposition();
+            if (currentType === "deoxidation") {
+                let steelTotal = 0;
+                for (const key of ["Fe_g", "Mn_field", "Si_g", "Al_g", "O_g", "S_g"]) {
+                    const raw = getStr(key);
+                    const value = Number(raw);
+                    if ((!raw && key !== "Mn_field") || !Number.isFinite(value) || value < 0) {
+                        throw new Error("钢液 " + key.split("_")[0] + " 必须为非负有限数值");
+                    }
+                    steelTotal += value;
+                }
+                if (Math.abs(steelTotal - 100) > 0.000001) {
+                    throw new Error("钢液组成合计须为 100 g（含 Mn），当前为 " + formatSlagMass(steelTotal) + " g");
+                }
+            }
+        } catch (error) {
+            updateSlagPreview();
+            showError(error.message);
+            return;
+        }
         const materialId = getStr("material_select");
         const purity = getNum("purity");
 
@@ -306,11 +392,7 @@
                 O_g: getNum("O_g"),
                 S_g: getNum("S_g"),
             },
-            slag: {
-                CaO_g: getNum("CaO_g"),
-                Al2O3_g: getNum("Al2O3_g"),
-                SiO2_g: getNum("SiO2_g"),
-            },
+            ...(slagInputMode === "parts" ? { slag_parts: slagValues.parts } : { slag: slagValues.grams }),
             conditions: {
                 T_C: getNum("T_C"),
                 P_atm: getNum("P_atm") || 1,
@@ -392,6 +474,7 @@
                     calc_type: job.calc_type,
                     steel: job.request.steel,
                     slag: job.request.slag,
+                    slag_parts: job.request.slag_parts,
                     conditions: job.request.conditions,
                     target: job.request.target,
                     solve_species: job.request.solve_species,
@@ -399,7 +482,7 @@
                     alpha_max: job.request.alpha_max,
                     material_id: job.request.material_id,
                     purity: job.request.purity,
-                });
+                }, true);
                 enterHistoryMode(jobId);
             }
 
@@ -522,6 +605,7 @@
             ["SiO₂", r.slag.SiO2_wtpct],
             ["MnO", r.slag.MnO_wtpct],
             ["FeO", r.slag.FeO_wtpct],
+            ["MgO", r.slag.MgO_wtpct ?? 0],
             ["CaS", r.slag.CaS_wtpct],
         ];
         slagTbody.innerHTML = slagRows

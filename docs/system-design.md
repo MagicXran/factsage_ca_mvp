@@ -1,6 +1,6 @@
 ﻿# FactSage 钢渣反应计算系统 — 技术设计文档
 
-> 版本: 1.0 | 更新日期: 2026-03-06
+> 版本: 1.1 | 更新日期: 2026-10-12
 > 适用范围: factsage_ca_mvp 项目
 
 ---
@@ -205,13 +205,17 @@ Fe_g + Mn_field + Si_g + Al_g + O_g + S_g = 100.000 g
 
 ### 4.3 渣的处理
 
-渣的各组分单独输入（CaO、Al₂O₃、SiO₂），不参与 100g 钢液约束。
+脱氧初始渣支持 Al₂O₃、SiO₂、MnO、FeO、CaO、MgO 六项质量份，不参与 100g 钢液约束。质量份不要求合计 100，每项实际质量 = 该项质量份 / 总质量份 × 1g。钢液:初始渣固定为 100:1，平衡后渣量不受 1g 约束。脱硫仍按原有三项克数输入。
+
+新脱氧任务在入队前检查：各质量份为非负有限数、总量 > 0、钢液（包含 Mn）合计为 100g，质量容差为 1e-6g。空 Mn 明确转为 0，其他非法数值不当作 0。拒绝溢出、换算下溢。页面展示换算克数，后端重新计算并保存原始质量份和实际克数。
+
+`slag_parts` 六项必填，未知项拒绝；未提供时，`slag` 仍表示实际克数，新脱氧提交须合计 1g。二者同时提供时，以 `slag_parts` 重新计算 `slag`。历史读取不调用换算或质量合计校验；旧记录缺失的 MnO/FeO/MgO 克数补 0。数据库沿用原 JSON 字段，无表结构变更。
 
 **渣钢比** = 渣总量 / 100g 钢液
 
 | 工序 | 渣总量 | 渣钢比 | 说明 |
 |------|--------|--------|------|
-| 脱氧 | 3.0g | 3% | 转炉下渣量少 |
+| 脱氧 | 1.0g | 1% | 六项质量份自动换算，钢液:渣 = 100:1 |
 | 脱硫 | 5.0g | 5% | LF 造渣量较多 |
 
 ### 4.4 实际换算
@@ -322,10 +326,14 @@ JobRequest
 │   ├── Al_g: float          # 铝 (g)，≥ 0
 │   ├── O_g: float           # 氧 (g)，≥ 0
 │   └── S_g: float           # 硫 (g)，≥ 0
-├── slag: SlagInput
+├── slag_parts: SlagParts?   # Al2O3/SiO2/MnO/FeO/CaO/MgO 六项质量份，仅脱氧
+├── slag: SlagInput?         # 实际克数；质量份提交时由后端填充
 │   ├── CaO_g: float         # 氧化钙 (g)
 │   ├── Al2O3_g: float       # 氧化铝 (g)
-│   └── SiO2_g: float        # 二氧化硅 (g)
+│   ├── SiO2_g: float        # 二氧化硅 (g)
+│   ├── MnO_g: float         # 氧化锰 (g)，旧记录默认 0
+│   ├── FeO_g: float         # 氧化亚铁 (g)，旧记录默认 0
+│   └── MgO_g: float         # 氧化镁 (g)，旧记录默认 0
 ├── conditions: ConditionsInput
 │   ├── T_C: float           # 温度 (°C)
 │   └── P_atm: float         # 压力 (atm)，默认 1.0
@@ -363,6 +371,7 @@ CalculationResult
 │   ├── SiO2_wtpct: float     # 渣中 SiO₂ (wt%)
 │   ├── MnO_wtpct: float      # 渣中 MnO (wt%)
 │   ├── FeO_wtpct: float      # 渣中 FeO (wt%)
+│   ├── MgO_wtpct: float      # 所选渣液相中的 MgO (wt%)，不含固相
 │   ├── CaS_wtpct: float      # 渣中 CaS (wt%)
 │   └── total_g: float        # 渣总质量 (g)
 ├── material_id: str?         # 工业物料 ID
@@ -393,7 +402,7 @@ CalculationResult
 const body = {
     calc_type: "deoxidation",
     steel: { Fe_g: 99.833, Mn_field: "0.1", Si_g: 0.01, ... },
-    slag: { CaO_g: 1.5, Al2O3_g: 0.5, SiO2_g: 1.0 },
+    slag_parts: { CaO: 1.5, Al2O3: 0.5, SiO2: 1.0, MnO: 0, FeO: 0, MgO: 0 },
     conditions: { T_C: 1600.0, P_atm: 1.0 },
     target: { element: "Al", value: 0.03, unit: "wtpct" },
     solve_species: "Al",
@@ -409,6 +418,7 @@ const body = {
 1. **Pydantic 自动校验**：字段类型、范围约束
 2. **物料校验**：`material_id` 存在时，自动设定 `solve_species`，校验 `target_element` 一致性
 3. **组合验证**：`validate_combination(solve_species, target_element)` 判断组合是否物理合理
+4. **初始渣换算**：`prepare_calculation()` 检查新脱氧输入，复制请求，将质量份换算为 1g；之后才入队保存。
 
 组合验证矩阵（`COMBINATION_MATRIX`）：
 
@@ -440,9 +450,9 @@ await self._queue.put(job_id)    # 入队等待 worker 处理
 | `{{STEEL_AL}}` | request.steel.Al_g | 0.002 |
 | `{{STEEL_O}}` | request.steel.O_g | 0.04 |
 | `{{STEEL_S}}` | request.steel.S_g | 0.015 |
-| `{{SLAG_CAO}}` | request.slag.CaO_g | 1.5 |
-| `{{SLAG_AL2O3}}` | request.slag.Al2O3_g | 0.5 |
-| `{{SLAG_SIO2}}` | request.slag.SiO2_g | 1.0 |
+| `{{SLAG_CAO}}` | request.slag.CaO_g | 0.5 |
+| `{{SLAG_AL2O3}}` | request.slag.Al2O3_g | 0.16666666666666666 |
+| `{{SLAG_SIO2}}` | request.slag.SiO2_g | 0.3333333333333333 |
 | `{{SOLVE_SPECIES}}` | request.solve_species | Al |
 | `{{SOLVE_STATE_TOKEN}}` | 白名单查询 | (25,1,s-FactPS,#1) |
 | `{{A_GUESS}}` | request.alpha_guess | 0.05 |
@@ -562,7 +572,24 @@ SAVE "result.res"       ← 保存二进制结果
 END
 ```
 
-### 8.3 模板渲染安全
+### 8.3 六组分渣扩展宏
+
+原 `.equi` 和 `run_equilib.mac.tpl` 保留。当 MnO、FeO、MgO 都为 0 时使用原宏；非零时使用 `run_equilib_slag.mac.tpl`，在 OPEN 后、CALC 前执行：
+
+```text
+SET REACTANT ADD MgO solid
+SET REACTANT MgO MASS 0.05
+```
+
+MnO、FeO 同理，仅添加非零项，量值取换算后的克数。MgO 引入 Mg 元素，另用 `SET SELECT COMPOUND + FToxid` 选择氧化物纯物种，并选择原模板所用的 SLAGA、SPINB、MeO_A、OlivA 相模型。其余原模板的相选择保留。该方式避免手工编造 `.equi` 内的物种编号；完整输入由 `.equi` 和 `.mac` 共同构成，不能仅查看 `.equi` 判断新增组分是否传入。
+
+命令来源：[FactSage 官方宏说明](https://www.crct.polymtl.ca/fact/Macros.htm) 与 [命令汇总](https://www.crct.polymtl.ca/fact/MacrosSummary.htm)，SET REACTANT / SET SELECT 部分。
+
+真实执行扩展宏后，检查 XML 的初始反应物质量（`page/reactant@n × header/reactant@mw`，兼容 D 指数），逐项与请求克数核对，并检查钢液目标含量。缺项、质量不符或目标丢失报错。MgO 结果仍只统计原有渣液相口径，不将固体 MgO 或尖晶石混入液渣比例。
+
+**验证边界：本地无 FactSage 安装；宏命令与静态传值验证不等于现场热力学验证。上线前须在目标 8.3/8.4 版本检查新增反应物、目标约束、Mg-bearing 固相/液相及手工 Equilib 对照结果。**
+
+### 8.4 模板渲染安全
 
 模板使用简单的 `{{KEY}} → value` 字符串替换。渲染完成后会检查是否有未替换的占位符，如果有则抛出异常。
 
@@ -742,7 +769,9 @@ o_ppm = max(1, O_g * 1e4 * 0.28)  # 脱氧后残余 O
 alpha = S_g * 35 + 0.005      # alpha 与硫含量正相关
 ```
 
-Mock 结果是**确定性的**（同输入 = 同输出），方便前端开发和测试。
+脱氧 Mock 的渣质量包含六项输入，并按原模拟公式将新增质量分配到 Al₂O₃ 或 SiO₂ 后重新计算百分比。MnO、FeO、MgO 不再被忽略或固定写死；这是流程测试数据，不是氧化还原平衡预测。脱硫 Mock 保持原行为。
+
+Mock 结果是**确定性的**（同输入 = 同输出），方便前端开发和测试，页面明确标为“模拟结果”。
 
 ---
 
@@ -795,7 +824,8 @@ factsage_ca_mvp/
 │   │       └── db.py                 # SQLite 数据库操作
 │   ├── templates/
 │   │   ├── equilib_estimate.equi.tpl # Equilib 输入模板
-│   │   └── run_equilib.mac.tpl       # Macro 执行模板
+│   │   ├── run_equilib.mac.tpl       # 原 Macro 执行模板
+│   │   └── run_equilib_slag.mac.tpl  # 非零 MnO/FeO/MgO 的扩展宏
 │   ├── presets/
 │   │   ├── deox_Al_target.json       # 脱氧预设
 │   │   └── desul_S_target.json       # 脱硫预设

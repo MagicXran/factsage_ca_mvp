@@ -241,7 +241,32 @@ def render_job_templates(job_id: str, request: JobRequest) -> Dict[str, Any]:
         "TEMP_C": str(request.conditions.T_C),
         "PRESS_ATM": str(request.conditions.P_atm),
     }
-    mac_tpl_text = _read_text(settings.templates_dir / "run_equilib.mac.tpl")
+    # 官方宏命令添加反应物，避免手改 .equi 的物种/目标约束编号。
+    # 原三组分及脱硫路径继续使用原宏。数量为后端换算后的实际克数。
+    extra_reactants = []
+    for oxide in ("MnO", "FeO", "MgO"):
+        mass = getattr(request.slag, f"{oxide}_g")
+        if mass > 0:
+            extra_reactants.extend([
+                f"SET REACTANT ADD {oxide} solid",
+                f"SET REACTANT {oxide} MASS {mass:.17g}",
+            ])
+    mac_template = "run_equilib.mac.tpl"
+    if extra_reactants:
+        mac_template = "run_equilib_slag.mac.tpl"
+        mac_vars["SLAG_REACTANTS"] = "\n".join(extra_reactants)
+        # Mg 扩充元素体系；由 FactSage 在已加载数据库中搜索氧化物物种。
+        # 液渣、尖晶石、单氧化物及橄榄石沿用原模板的相模型。
+        mac_vars["SLAG_PHASE_SELECTION"] = ""
+        if request.slag.MgO_g > 0:
+            mac_vars["SLAG_PHASE_SELECTION"] = "\n".join([
+                "SET SELECT COMPOUND + FToxid",
+                "SET SELECT SOLUTION + FToxid-SLAGA",
+                "SET SELECT SOLUTION + FToxid-SPINB",
+                "SET SELECT SOLUTION + FToxid-MeO_A",
+                "SET SELECT SOLUTION + FToxid-OlivA",
+            ])
+    mac_tpl_text = _read_text(settings.templates_dir / mac_template)
     mac_text = _render_tpl(mac_tpl_text, mac_vars)
     mac_path = in_dir / f"{prefix}.mac"
     _write_text(mac_path, mac_text)

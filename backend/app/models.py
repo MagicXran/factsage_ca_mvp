@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 # ─── 枚举 ────────────────────────────────────────────────
@@ -37,6 +37,21 @@ class SlagInput(BaseModel):
     CaO_g: float = Field(..., ge=0, description="CaO (g)")
     Al2O3_g: float = Field(..., ge=0, description="Al₂O₃ (g)")
     SiO2_g: float = Field(..., ge=0, description="SiO₂ (g)")
+    MnO_g: float = Field(0.0, ge=0, allow_inf_nan=False, description="MnO (g)")
+    FeO_g: float = Field(0.0, ge=0, allow_inf_nan=False, description="FeO (g)")
+    MgO_g: float = Field(0.0, ge=0, allow_inf_nan=False, description="MgO (g)")
+
+
+class SlagParts(BaseModel):
+    """脱氧初始渣质量份；与实际克数分开保存，不在模型读取时换算。"""
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    Al2O3: float = Field(..., ge=0, allow_inf_nan=False)
+    SiO2: float = Field(..., ge=0, allow_inf_nan=False)
+    MnO: float = Field(..., ge=0, allow_inf_nan=False)
+    FeO: float = Field(..., ge=0, allow_inf_nan=False)
+    CaO: float = Field(..., ge=0, allow_inf_nan=False)
+    MgO: float = Field(..., ge=0, allow_inf_nan=False)
 
 
 class ConditionsInput(BaseModel):
@@ -53,7 +68,8 @@ class TargetInput(BaseModel):
 class JobRequest(BaseModel):
     calc_type: CalcType
     steel: SteelInput
-    slag: SlagInput
+    slag: Optional[SlagInput] = Field(None, description="实际初始渣质量 (g)，质量份提交时由后端计算")
+    slag_parts: Optional[SlagParts] = Field(None, description="脱氧初始渣质量份，优先用于换算为 1 g")
     conditions: ConditionsInput
     target: TargetInput
     solve_species: str = Field("Al", description="求解物质（白名单校验）")
@@ -61,6 +77,12 @@ class JobRequest(BaseModel):
     alpha_max: float = Field(10.0, gt=0, description="ESTA 搜索上限 (g)")
     material_id: Optional[str] = Field(None, description="工业物料ID")
     purity: Optional[float] = Field(None, gt=0, le=100, description="纯度百分比")
+
+    @model_validator(mode="after")
+    def require_slag_input(self):
+        if self.slag is None and self.slag_parts is None:
+            raise ValueError("请提供渣质量 slag 或脱氧渣质量份 slag_parts")
+        return self
 
 
 # ─── 结果模型 ────────────────────────────────────────────
@@ -82,6 +104,7 @@ class SlagResult(BaseModel):
     SiO2_wtpct: float = 0.0
     MnO_wtpct: float = 0.0
     FeO_wtpct: float = 0.0
+    MgO_wtpct: float = 0.0
     CaS_wtpct: float = 0.0
     total_g: float = 0.0
 

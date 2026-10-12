@@ -96,6 +96,12 @@ async def calculate(request: JobRequest) -> JobResponse:
     if level == "reject":
         raise HTTPException(status_code=400, detail=msg)
 
+    from ..services.slag_conversion import prepare_calculation
+    try:
+        request = prepare_calculation(request)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     job_id = await job_manager.submit(request)
     job = job_manager.get(job_id)
     return JobResponse(

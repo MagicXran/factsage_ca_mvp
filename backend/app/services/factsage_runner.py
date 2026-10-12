@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import subprocess
 import sys
 from pathlib import Path
@@ -86,7 +87,7 @@ def _build_diagnostic(request: JobRequest, tried_limits: List[float]) -> str:
 async def _real_calculation(
     request: JobRequest, paths: Dict[str, Any]
 ) -> CalculationResult:
-    from .result_parser import NoSolutionError, parse_result_xml
+    from .result_parser import NoSolutionError, parse_result_xml, validate_slag_reactants
     from .template_renderer import re_render_equi_alpha_max
 
     loop = asyncio.get_event_loop()
@@ -112,6 +113,13 @@ async def _real_calculation(
 
         try:
             result = parse_result_xml(xml_path, solve_species=request.solve_species)
+            if any(getattr(request.slag, f"{oxide}_g") > 0 for oxide in ("MnO", "FeO", "MgO")):
+                validate_slag_reactants(xml_path, request.slag)
+                # 添加反应物后仍须达到原钢液目标，防止目标约束在引擎中丢失。
+                actual = getattr(result.steel, request.target.element + "_wtpct")
+                expected = request.target.value / 1e4 if request.target.unit.lower().strip() == "ppm" else request.target.value
+                if not math.isclose(actual, expected, rel_tol=1e-3, abs_tol=1e-4):
+                    raise ValueError(f"扩展渣计算未达到钢液 {request.target.element} 目标：实际 {actual} wt%，目标 {expected} wt%")
             _apply_material_amount(result, request)
             return result
         except NoSolutionError:
@@ -136,7 +144,9 @@ async def _mock_calculation(request: JobRequest) -> CalculationResult:
         + request.steel.O_g
         + request.steel.S_g
     )
-    slag_total_g = request.slag.CaO_g + request.slag.Al2O3_g + request.slag.SiO2_g
+    slag_total_g = sum(request.slag.model_dump().values())
+    if request.calc_type.value == "deoxidation":
+        total_steel_g += float(request.steel.Mn_field.strip() or "0")
     T_K = request.conditions.T_C + 273.15
 
     if request.target.element == "Al":
@@ -145,6 +155,19 @@ async def _mock_calculation(request: JobRequest) -> CalculationResult:
         result = _mock_deox_si(request, total_steel_g, slag_total_g, T_K)
     else:
         result = _mock_desulfurization(request, total_steel_g, slag_total_g, T_K)
+
+    if request.calc_type.value == "deoxidation":
+        # 仅用于界面/流程联调：六组分都参与质量核算，不模拟真实还原平衡。
+        from .slag_conversion import OXIDES
+        masses = {oxide: getattr(request.slag, f"{oxide}_g") for oxide in OXIDES}
+        product = "Al2O3" if request.target.element == "Al" else "SiO2"
+        masses[product] += result.alpha_g * (0.6 if product == "Al2O3" else 0.5)
+        total = sum(masses.values())
+        result.slag = SlagResult(
+            **{f"{oxide}_wtpct": round(mass / total * 100, 2) for oxide, mass in masses.items()},
+            total_g=round(total, 2),
+        )
+        result.steel.Mn_wtpct = round(float(request.steel.Mn_field.strip() or "0") / total_steel_g * 100, 4)
 
     # 工业物料用量换算
     _apply_material_amount(result, request)

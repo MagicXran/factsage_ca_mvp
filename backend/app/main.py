@@ -53,7 +53,9 @@ app.add_middleware(
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
     logger.error("422 验证失败  url=%s  body=%s  errors=%s",
                  request.url, await request.body(), exc.errors())
-    return JSONResponse(status_code=422, content={"detail": exc.errors()})
+    # 非有限浮点和模型级 ValueError 可能不可 JSON 序列化；返回定位/说明即可。
+    detail = [{key: error[key] for key in ("type", "loc", "msg")} for error in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": detail})
 
 # 注册 API 路由
 app.include_router(jobs.router)

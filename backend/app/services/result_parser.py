@@ -2,14 +2,49 @@
 """解析 FactSage Equilib XML 结果（适配 FactSage 8.3 / 8.4）"""
 from __future__ import annotations
 
+import math
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from ..models import CalculationResult, SlagResult, SteelResult
+from ..models import CalculationResult, SlagInput, SlagResult, SteelResult
 
 
 class NoSolutionError(Exception):
     """FactSage 未找到解（ESTA 区间内无解）时抛出"""
+
+
+def validate_slag_reactants(xml_path: Path, slag: SlagInput) -> None:
+    """核对扩展宏真正加载的初始质量，不能用平衡产物质量代替。"""
+    root = ET.parse(xml_path).getroot()
+    header, page = root.find("header"), root.find("page")
+    if header is None or page is None:
+        raise ValueError("无法核对初始渣：XML 缺少 header/page")
+    amounts = {node.get("id"): node for node in page.findall("reactant")}
+    masses: dict[str, float] = {}
+    for node in header.findall("reactant"):
+        name = node.get("name", "")
+        if name + "_g" not in SlagInput.model_fields:
+            continue
+        amount = amounts.get(node.get("id"))
+        if amount is None:
+            raise ValueError(f"FactSage 输出缺少 {name} 初始质量，请检查扩展宏")
+        try:
+            if "g" in amount.attrib:
+                mass = float(amount.attrib["g"].replace("D", "E").replace("d", "e"))
+            else:
+                mass = float(amount.attrib["n"].replace("D", "E").replace("d", "e")) * float(node.attrib["mw"])
+        except (KeyError, ValueError) as exc:
+            raise ValueError(f"FactSage 输出的 {name} 初始质量无法解析") from exc
+        if not math.isfinite(mass) or mass < 0:
+            raise ValueError(f"FactSage 输出的 {name} 初始质量异常")
+        masses[name] = masses.get(name, 0) + mass
+    for field, expected in slag.model_dump().items():
+        oxide = field.removesuffix("_g")
+        if expected > 0 and oxide not in masses:
+            raise ValueError(f"FactSage 未加载初始渣反应物 {oxide}，请检查扩展宏及数据库")
+        actual = masses.get(oxide, 0)
+        if not math.isclose(actual, expected, rel_tol=5e-6, abs_tol=1e-12):
+            raise ValueError(f"FactSage 中 {oxide} 实际质量 {actual:.12g} g 与提交值 {expected:.12g} g 不符")
 
 
 def _check_no_solution(xml_path: Path) -> bool:
@@ -135,6 +170,7 @@ def parse_result_xml(xml_path: Path, solve_species: str = "Ca") -> CalculationRe
         SiO2_wtpct=round(_wt(slag_pid, "SiO2"), 2),
         MnO_wtpct=round(_wt(slag_pid, "MnO"), 2),
         FeO_wtpct=round(_wt(slag_pid, "FeO"), 2),
+        MgO_wtpct=round(_wt(slag_pid, "MgO"), 2),
         CaS_wtpct=round(_wt(slag_pid, "CaS"), 2),
         total_g=round(phase_total_g.get(slag_pid, 0.0), 2) if slag_pid else 0.0,
     )

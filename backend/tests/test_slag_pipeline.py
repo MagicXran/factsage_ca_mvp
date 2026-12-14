@@ -103,6 +103,40 @@ def test_api_persists_parts_and_effective_grams_and_rejects_bad_request(tmp_path
         manager._db.close()
 
 
+def test_steel_target_totals_include_associates_only_in_metal(tmp_path):
+    # 100 g 钢液；component 按 id 而非 XML 出现顺序对应组成向量。
+    xml = """<file><header>
+    <component id="2" name="Al" mw="27"/><component id="1" name="Fe" mw="56"/>
+    <component id="3" name="O" mw="16"/><component id="4" name="Si" mw="28"/>
+    <component id="5" name="S" mw="32"/>
+    <species_definition><solution phase_id="2" state="FTmisc-Fe-liq">
+      <species id="1" name="Fe" components="1 0 0 0 0"/>
+      <species id="2" name="Al" components="0 1 0 0 0"/>
+      <species id="3" name="AlO" components="0 1 1 0 0"/>
+      <species id="4" name="Al2O" components="0 2 1 0 0"/>
+      <species id="5" name="SiO" components="0 0 1 1 0"/>
+      <species id="6" name="FeS" components="1 0 0 0 1"/>
+    </solution><solution phase_id="5" state="FToxid-Slag-liq">
+      <species id="7" name="Al2O3" components="0 2 3 0 0"/>
+    </solution></species_definition></header><page alpha="0.2" T="1873" P="1">
+      <result id="1" g="99.745"/><result id="2" g="0.01"/>
+      <result id="3" g="0.043"/><result id="4" g="0.070"/>
+      <result id="5" g="0.044"/><result id="6" g="0.088"/>
+      <result id="7" g="3"/>
+    </page></file>"""
+    path = tmp_path / "result.xml"
+    path.write_text(xml, encoding="utf-8")
+    result = parse_result_xml(path)
+    assert result.steel.total_g == 100
+    assert result.steel.Al_wtpct == .091
+    assert result.steel.Si_wtpct == .028
+    assert result.steel.S_wtpct == .032
+    assert result.slag.Al2O3_wtpct == 100
+    path.write_text(xml.replace("0 2 1 0 0", "0 2 1"), encoding="utf-8")
+    with pytest.raises(ValueError, match="Al2O"):
+        parse_result_xml(path)
+
+
 def test_solver_output_must_contain_actual_added_mass(tmp_path):
     from app.services.result_parser import validate_slag_reactants
     req = prepare_calculation(JobRequest.model_validate(request_data()))
@@ -123,7 +157,7 @@ def test_solver_output_must_contain_actual_added_mass(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("problem", [None, "missing_reactant", "wrong_target"])
+@pytest.mark.parametrize("problem", [None, "missing_reactant", "wrong_target", "rounded_target"])
 async def test_real_runner_checks_engine_output_before_success(problem, tmp_path, monkeypatch):
     from app.services import factsage_runner
     monkeypatch.setenv("WORK_ROOT", str(tmp_path))
@@ -143,6 +177,9 @@ async def test_real_runner_checks_engine_output_before_success(problem, tmp_path
         xml = xml.replace('name="MgO" mw=', 'name="Unknown" mw=')
     if problem == "wrong_target":
         xml = xml.replace('id="al" g="0.03"', 'id="al" g="0.3"')
+    if problem == "rounded_target":
+        # 超差 0.0001004 wt%，不能先舍入到 0.029900 再判定。
+        xml = xml.replace('g="99.97"', 'g="99.9701004"').replace('g="0.03"', 'g="0.0298996"')
     (paths["out_dir"] / "result.xml").write_text(xml, encoding="utf-8")
     monkeypatch.setattr(factsage_runner, "_run_factsage_blocking", lambda path: 0)
     if problem:

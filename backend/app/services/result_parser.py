@@ -6,7 +6,7 @@ import math
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from ..models import CalculationResult, SlagInput, SlagResult, SteelResult
+from ..models import CalculationResult, SlagInput, SlagResult, SteelResult, TargetInput
 
 
 class NoSolutionError(Exception):
@@ -60,7 +60,43 @@ def _check_no_solution(xml_path: Path) -> bool:
     return False
 
 
-def parse_result_xml(xml_path: Path, solve_species: str = "Ca") -> CalculationResult:
+def _steel_target_masses(header: ET.Element, steel: ET.Element, grams: dict[str, float]) -> dict[str, float]:
+    """按 Fe-liq 物种的化学计量分摊质量，返回各目标元素的总克数。"""
+    totals = dict.fromkeys(("Al", "Si", "S"), 0.0)
+    components = sorted(header.findall("component"), key=lambda c: int(c.attrib["id"]))
+    for i, component in enumerate(components, 1):
+        mw = float(component.attrib["mw"])
+        if int(component.attrib["id"]) != i or not math.isfinite(mw) or mw <= 0:
+            raise ValueError(f"钢液元素表第 {i} 项编号或原子量异常")
+    for species in steel.iter("species"):
+        g = grams.get(species.get("id"), 0.0)
+        if not g:
+            continue
+        name = species.get("name", "")
+        if not components and "components" not in species.attrib:
+            # 兼容仅含单元素物种的旧 XML，不能将未知化合物当成单元素。
+            if name not in ("Fe", "Mn", "Ca", "Mg", "C", "O", *totals):
+                raise ValueError(f"钢液物种 {name} 缺少元素组成")
+            if name in totals:
+                totals[name] += g
+            continue
+        counts = species.get("components", "").split()
+        if len(counts) != len(components):
+            raise ValueError(f"钢液物种 {name} 的组成与元素表不匹配")
+        weights = [float(n) * float(c.attrib["mw"]) for n, c in zip(counts, components)]
+        mass = math.fsum(weights)
+        if not math.isfinite(mass) or mass <= 0 or any(w < 0 for w in weights):
+            raise ValueError(f"钢液物种 {name} 的组成质量异常")
+        for component, weight in zip(components, weights):
+            element = component.attrib["name"]
+            if element in totals:
+                totals[element] += g * weight / mass
+    return totals
+
+
+def parse_result_xml(
+    xml_path: Path, solve_species: str = "Ca", *, target: TargetInput | None = None
+) -> CalculationResult:
     """解析 Equilib XML 并返回结构化结果"""
     tree = ET.parse(xml_path)
     root = tree.getroot()
@@ -131,14 +167,17 @@ def parse_result_xml(xml_path: Path, solve_species: str = "Ca") -> CalculationRe
     # 收集各相质量
     phase_total_g: dict[str, float] = {}
     phase_species_g: dict[str, dict[str, float]] = {}
-    for r in page.findall("result"):
-        sid = r.attrib.get("id")
-        if not sid:
-            continue
+    steel_grams: dict[str, float] = {}
+    for r in valid_results:
+        sid = r.attrib["id"]
         pid = species_to_phase.get(sid)
         if not pid:
             continue
         g = float(r.attrib.get("g", "0") or 0)
+        if pid == steel_pid:
+            if not r.get("g") or not math.isfinite(g) or g < 0:
+                raise ValueError(f"钢液物种 {sid} 质量异常")
+            steel_grams[sid] = steel_grams.get(sid, 0.0) + g
         phase_total_g[pid] = phase_total_g.get(pid, 0.0) + g
         sname = species_name.get(sid, sid)
         bucket = phase_species_g.setdefault(pid, {})
@@ -152,16 +191,28 @@ def parse_result_xml(xml_path: Path, solve_species: str = "Ca") -> CalculationRe
             return 0.0
         return 100.0 * phase_species_g.get(phase_id, {}).get(species, 0.0) / tot
 
+    steel_phase = spec_def.find(f"solution[@phase_id='{steel_pid}']")
+    steel_total = phase_total_g.get(steel_pid, 0.0)
+    if steel_phase is None or not math.isfinite(steel_total) or steel_total <= 0:
+        raise ValueError("钢液相 (Fe-liq) 质量无效")
+    masses = _steel_target_masses(header, steel_phase, steel_grams)
+    wt = {element: 100 * g / steel_total for element, g in masses.items()}
+    if target is not None:
+        actual = wt[target.element]
+        expected = target.value / 1e4 if target.unit.lower().strip() == "ppm" else target.value
+        if not math.isclose(actual, expected, rel_tol=1e-3, abs_tol=1e-4):
+            raise ValueError(f"扩展渣计算未达到钢液 {target.element} 目标：实际 {actual:.10g} wt%，目标 {expected} wt%")
+
     o_wt = _wt(steel_pid, "O")
     steel = SteelResult(
         Fe_wtpct=round(_wt(steel_pid, "Fe"), 4),
         Mn_wtpct=round(_wt(steel_pid, "Mn"), 4),
-        Si_wtpct=round(_wt(steel_pid, "Si"), 4),
-        Al_wtpct=round(_wt(steel_pid, "Al"), 6),
+        Si_wtpct=round(wt["Si"], 4),
+        Al_wtpct=round(wt["Al"], 6),
         O_wtpct=round(o_wt, 5),
         O_ppm=round(o_wt * 1e4, 1),
-        S_wtpct=round(_wt(steel_pid, "S"), 5),
-        total_g=round(phase_total_g.get(steel_pid, 0.0), 2),
+        S_wtpct=round(wt["S"], 5),
+        total_g=round(steel_total, 2),
     )
 
     slag = SlagResult(

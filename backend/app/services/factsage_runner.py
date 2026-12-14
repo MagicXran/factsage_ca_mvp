@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
 import subprocess
 import sys
 from pathlib import Path
@@ -112,14 +111,12 @@ async def _real_calculation(
             raise FileNotFoundError(f"FactSage 输出未找到: {xml_path}")
 
         try:
-            result = parse_result_xml(xml_path, solve_species=request.solve_species)
-            if any(getattr(request.slag, f"{oxide}_g") > 0 for oxide in ("MnO", "FeO", "MgO")):
+            extended = any(getattr(request.slag, f"{oxide}_g") > 0 for oxide in ("MnO", "FeO", "MgO"))
+            result = parse_result_xml(
+                xml_path, solve_species=request.solve_species, target=request.target if extended else None
+            )
+            if extended:
                 validate_slag_reactants(xml_path, request.slag)
-                # 添加反应物后仍须达到原钢液目标，防止目标约束在引擎中丢失。
-                actual = getattr(result.steel, request.target.element + "_wtpct")
-                expected = request.target.value / 1e4 if request.target.unit.lower().strip() == "ppm" else request.target.value
-                if not math.isclose(actual, expected, rel_tol=1e-3, abs_tol=1e-4):
-                    raise ValueError(f"扩展渣计算未达到钢液 {request.target.element} 目标：实际 {actual} wt%，目标 {expected} wt%")
             _apply_material_amount(result, request)
             return result
         except NoSolutionError:
